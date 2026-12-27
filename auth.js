@@ -124,18 +124,21 @@ export async function createSession(store,config,identity,now=Date.now()){
  });
  return {token,expiresAt,identity};
 }
-export async function readSession(store,config,token,authMode,now=Date.now()){
+// Same session checks, usable inside an already-open workspace transaction.
+export function readSessionFromState(s,config,token,authMode,now=Date.now()){
  if(!isRandom(token)||config.secret.length<32||(['google','firebase'].includes(authMode)&&!config.configured))return null;
  const key=tokenHash(config,token);
- return store.transact(s=>{
-  prune(s,now);
-  const record=s.authSessions.find(x=>eq(x.sessionId,key));
-  if(!record||!!record.publicSignup!==!!config.publicSignup)return null;
-  if(authMode==='google'&&(record.provider!=='google'||!config.allowedEmails.includes(record.email)))return null;
-  if(authMode==='firebase'&&(record.provider!=='firebase'||record.projectId!==config.firebase?.projectId||!record.uid||(config.publicSignup?false:!config.allowedEmails.includes(record.email))))return null;
-  if(authMode==='local-key'&&record.provider!=='local-key')return null;
-  return {...record};
- });
+ prune(s,now);
+ const record=s.authSessions.find(x=>eq(x.sessionId,key));
+ if(!record||!!record.publicSignup!==!!config.publicSignup)return null;
+ if(authMode==='google'&&(record.provider!=='google'||!config.allowedEmails.includes(record.email)))return null;
+ if(authMode==='firebase'&&(record.provider!=='firebase'||record.projectId!==config.firebase?.projectId||!record.uid||(config.publicSignup?false:!config.allowedEmails.includes(record.email))))return null;
+ if(authMode==='local-key'&&record.provider!=='local-key')return null;
+ return {...record};
+}
+export async function readSession(store,config,token,authMode,now=Date.now()){
+ if(!isRandom(token)||config.secret.length<32||(['google','firebase'].includes(authMode)&&!config.configured))return null;
+ return store.transact(s=>readSessionFromState(s,config,token,authMode,now));
 }
 export async function revokeSession(store,config,token){
  if(!isRandom(token)||config.secret.length<32)return;
