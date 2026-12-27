@@ -44,19 +44,72 @@ export function publicPlatform(storage,mode){
   })});
   return cached.get(key);
  }
- async function forUser(user){
+ function workspaceForUser(s,user){
   const key=ownerKey(user);
-  await root.transact(s=>{
-   if(!Object.hasOwn(s.tenants,key)){
-    if(Object.keys(s.tenants).length>=MAX_ACCOUNTS)throw fail('Development workspace signup capacity reached.',503);
-    const w=blank(mode);w.merchantProfile=newProfile();
-    w.settings.name=String(user.name||'Merchant').slice(0,100);
-    w.settings.email=String(user.email||'').slice(0,254);
-    w.settings.business='My business';
-    s.tenants[key]=w;
-   }
-  });
+  if(!Object.hasOwn(s.tenants,key)){
+   if(Object.keys(s.tenants).length>=MAX_ACCOUNTS)throw fail('Development workspace signup capacity reached.',503);
+   const w=blank(mode);w.merchantProfile=newProfile();
+   w.settings.name=String(user.name||'Merchant').slice(0,100);
+   w.settings.email=String(user.email||'').slice(0,254);
+   w.settings.business='My business';
+   s.tenants[key]=w;
+  }
+  const w=s.tenants[key];if(w.mode!==mode)throw fail('Workspace mode mismatch.',409);
+  return {key,w};
+ }
+ async function forUser(user){
+  const key=await root.transact(s=>workspaceForUser(s,user).key);
   return scope(key);
+ }
+ // Verify the server-held session and get/create only its own merchant scope in one transaction.
+ async function transactUser(resolveUser,fn){
+  return root.transact(async s=>{
+   const user=resolveUser(s);
+   if(!user)throw fail('Google sign-in required.',401);
+   const {key,w}=workspaceForUser(s,user);
+   const result=await fn(w,user);checkUnique(s,key,w);return result;
+  });
+ }
+ // Fresh Firestore reads for display-only endpoints: no transaction lock or persisted modifications.
+ async function readUser(resolveUser,fn){
+  const read=storage.read||storage.transact;
+  return read(s=>{
+   initRoot(s);const user=resolveUser(s);if(!user)throw fail('Google sign-in required.',401);
+   const w=s.tenants[ownerKey(user)];if(!w)return null;
+   if(w.mode!==mode)throw fail('Workspace mode mismatch.',409);
+   return fn(w,user);
+  });
+ }
+ async function readOrder(id,token,fn){
+  if(!validOrderId(id)||typeof token!=='string'||!(/^[a-f0-9]{48}$/).test(token))throw fail('Order not found.',404);
+  const read=storage.read||storage.transact;
+  return read(s=>{
+   initRoot(s);const w=Object.values(s.tenants).find(w=>w.orders.some(o=>o.id===id&&o.checkoutToken===token));
+   if(!w)throw fail('Order not found.',404);
+   if(w.mode!==mode)throw fail('Workspace mode mismatch.',409);
+   return fn(w);
+  });
+ }
+ async function transactMatching(predicate,missing,fn){
+  return root.transact(async s=>{
+   const pair=Object.entries(s.tenants).find(([,w])=>predicate(w));
+   if(!pair)throw fail(missing.message,missing.http);
+   const [key,w]=pair;if(w.mode!==mode)throw fail('Workspace mode mismatch.',409);
+   const result=await fn(w);checkUnique(s,key,w);return result;
+  });
+ }
+ async function transactApiKey(raw,fn){
+  if(typeof raw!=='string'||!(/^(?:pay_nexera_|pay_nexora_|vex_)[a-f0-9]{48}$/).test(raw))throw fail('Missing or invalid x-pay-nexera-api-key.',401);
+  const digest=hash(raw);
+  return transactMatching(w=>w.apps.some(a=>a.active&&a.apiKeyHash===digest),{message:'Invalid or disabled API key.',http:401},fn);
+ }
+ async function transactRequest(id,token,fn){
+  if(typeof id!=='string'||!/^REQ_[A-F0-9]{24}$/.test(id)||typeof token!=='string'||!(/^[a-f0-9]{64}$/).test(token))throw fail('Payment request not found.',404);
+  return transactMatching(w=>w.requests.some(r=>r.id===id&&r.requestToken===token),{message:'Payment request not found.',http:404},fn);
+ }
+ async function transactLink(id,fn){
+  if(typeof id!=='string'||!/^PLINK_[A-F0-9]{24}$/.test(id))throw fail('Link not found.',404);
+  return transactMatching(w=>w.links.some(l=>l.id===id),{message:'Link not found.',http:404},fn);
  }
  async function findScope(predicate,missing){
   const key=await root.transact(s=>Object.entries(s.tenants).find(([,w])=>predicate(w))?.[0]||null);
@@ -81,7 +134,7 @@ export function publicPlatform(storage,mode){
   return findScope(w=>w.links.some(l=>l.id===id),{message:'Link not found.',http:404});
  }
  async function allScopes(){return (await root.transact(s=>Object.keys(s.tenants))).map(scope);}
- return {root,forUser,forApiKey,forOrder,forLink,forRequest,allScopes};
+ return {root,forUser,transactUser,readUser,readOrder,transactApiKey,transactRequest,transactLink,forApiKey,forOrder,forLink,forRequest,allScopes};
 }
 
 export function merchantConfig(global,state){
