@@ -10,7 +10,7 @@ import {mailSettings,smtpSender,deliverRequest,requestUrl} from './request-mail.
 import {beginGmailConnect,finishGmailConnect,disconnectGmail} from './gmail.js';
 import {pollReceipts,canPollOrder,ORDER_POLL_MS,DASHBOARD_POLL_MS} from './polling.js';
 import {firebaseConfig} from './firebase-login.js';
-import {googleConfig,beginGoogleLogin,finishGoogleLogin,createSession,readSession,revokeSession,publicIdentity,LOGIN_PATH,CALLBACK_PATH,SESSION_COOKIE,STATE_COOKIE,SESSION_SECONDS,STATE_SECONDS} from './auth.js';
+import {googleConfig,beginGoogleLogin,finishGoogleLogin,createSession,readSession,readSessionFromState,revokeSession,publicIdentity,LOGIN_PATH,CALLBACK_PATH,SESSION_COOKIE,STATE_COOKIE,SESSION_SECONDS,STATE_SECONDS} from './auth.js';
 const ROOT=path.dirname(fileURLToPath(import.meta.url));
 // Load simple .env lines without third-party dependencies. Environment always wins.
 try{for(let l of fs.readFileSync(path.join(ROOT,'.env'),'utf8').split(/\r?\n/)){let m=l.match(/^\s*([A-Z_0-9]+)\s*=\s*(.*?)\s*$/);if(m&&process.env[m[1]]===undefined)process.env[m[1]]=m[2].replace(/^(['"])(.*)\1$/,'$2');}}catch(e){if(e.code!=='ENOENT')throw e;}
@@ -43,7 +43,7 @@ if((deployed||mode==='reconciliation'||process.env.STORE==='firestore')&&!loginC
 if(deployed&&process.env.STORE!=='firestore')throw Error('Hosted mode requires STORE=firestore for durable storage.');
 const rawStorePromise=process.env.STORE==='firestore'?firestoreStore(mode,publicMode):Promise.resolve(localStore(process.env.DATA_FILE||path.join(ROOT,'data',(publicMode?'public-':'')+mode+'.json'),mode));
 const platformPromise=rawStorePromise.then(raw=>publicMode?publicPlatform(raw,mode):null);
-const storePromise=platformPromise.then(async platform=>{if(platform)return platform.root;const raw=await rawStorePromise;return {transact:fn=>raw.transact(s=>{if(s.accountMode==='public'||s.tenants)err('Storage account mode mismatch; use separate workspaces.',409);return fn(s);})};});
+const storePromise=platformPromise.then(async platform=>{if(platform)return platform.root;const raw=await rawStorePromise;const checked=fn=>s=>{if(s.accountMode==='public'||s.tenants)err('Storage account mode mismatch; use separate workspaces.',409);return fn(s);};return {transact:fn=>raw.transact(checked(fn)),read:fn=>raw.read(checked(fn))};});
 const configFor=s=>publicMode?merchantConfig(c,s):c;
 const apiKeyFrom=req=>req.headers['x-pay-nexera-api-key']||req.headers['x-pay-nexora-api-key']||req.headers['x-vex-api-key']||String(req.headers.authorization||'').replace(/^Bearer /,'');
 const safeEq=(a,b)=>{const x=Buffer.from(String(a??'')),y=Buffer.from(String(b??''));return x.length===y.length&&crypto.timingSafeEqual(x,y);};
@@ -70,6 +70,8 @@ function appAuth(s,req){let raw=apiKeyFrom(req);if(!raw)err('Missing x-pay-nexer
 function checkoutUrl(o){return c.base+'/checkout?order='+encodeURIComponent(o.id)+'&token='+encodeURIComponent(o.checkoutToken);}
 function orderResult(o){let x=publicOrder(o);return {...x,checkoutUrl:checkoutUrl(o),qrImageUrl:o.upiIntentUrl?c.base+'/api/qr?order='+encodeURIComponent(o.id)+'&token='+encodeURIComponent(o.checkoutToken):null,status:({Pending:'PENDING',Review:'REVIEW',Paid:'SUCCESS',Expired:'EXPIRED',Cancelled:'CANCELLED',Failed:'FAILED'})[o.status]||o.status};}
 function getCheckoutOrder(s,url){let o=find(s,'orders',url.searchParams.get('order'));if(!safeEq(url.searchParams.get('token'),o.checkoutToken))err('Invalid checkout token.',404);return o;}
+function checkoutProjection(o){let r=orderResult(o);return {id:r.id,originalAmount:r.originalAmount,payableAmount:r.payableAmount,decimalAdjustment:r.decimalAdjustment!==false,status:r.status,expiresAt:r.expiresAtMs,payeeName:r.payeeName||null,payeeUpi:r.payeeUpi||null,upiIntentUrl:r.upiIntentUrl,qrImageUrl:r.qrImageUrl,mode};}
+function createLinkCheckout(s,d){let l=find(s,'links',d.id);if(l.status!=='Active')err('Link unavailable.',409);expire(s);let pending=s.orders.find(x=>x.linkId===l.id&&['Pending','Review'].includes(x.status));if(pending)err('An active checkout already exists for this link. Retry after it expires.',409);return createOrder(s,{customer_name:req(d,'customer'),email:req(d,'email'),amount:money(l.amount),linkId:l.id,description:l.title},null,configFor(s));}
 async function dispatchEvent(store,eventId){
  let ev=await store.transact(s=>{
   let e=s.events.find(x=>x.id===eventId);if(!e||e.status!=='Queued')return null;
@@ -98,7 +100,7 @@ export default async function handler(request,response){
  let requestMethod=request.method||'GET',u;
  try{
   u=new URL(request.url,c.base);let p=u.pathname,method=requestMethod;
-  if(method==='GET'&&p==='/healthz')return json(response,200,{ok:true,service:'PayNexera'});
+  if(method==='GET'&&p==='/healthz'){response.setHeader('X-PayNexera-Revision','3.2-fast-data-qr');return json(response,200,{ok:true,service:'PayNexera'});}
   if(method==='GET'&&p==='/')return json(response,200,{ok:true,service:'PayNexera API',frontend:deployed?c.base:null});
   let store=await storePromise;
   if(!deployed&&!['127.0.0.1','localhost'].includes(String(request.headers.host||'').split(':')[0]))err('Local host only.',403);
@@ -141,6 +143,64 @@ export default async function handler(request,response){
    await revokeSession(store,loginConfig,cookies(request)[SESSION_COOKIE]);
    response.setHeader('Set-Cookie',[cookie(SESSION_COOKIE,'',0),cookie(STATE_COOKIE,'',0),cookie('neon_oauth','',0)]);
    return json(response,200,{success:true});
+  }
+  // Fast dashboard route: one transaction for session validation, tenant selection and projection.
+  // Never await Gmail or outbound webhooks on initial page load.
+  if(method==='GET'&&p==='/api/state'){
+   const start=performance.now();
+   const resolveUser=s=>{
+    if(authMode==='local-key'&&c.admin&&safeEq(request.headers['x-dashboard-admin-key'],c.admin))return {provider:'local-key',name:'Local test administrator',email:'',sessionId:'local-key-header'};
+    return readSessionFromState(s,loginConfig,cookies(request)[SESSION_COOKIE],authMode);
+   };
+   const project=(s,user)=>{expire(s);return {...dashboardProjection(s),identity:publicIdentity(user)};};
+   const snapshotProject=(s,user)=>{
+    const now=Date.now();
+    // Persist newly expired orders through a real transaction; otherwise simply read.
+    if(s.orders.some(o=>o.status==='Pending'&&now>=o.expiresAtMs)||s.requests.some(r=>r.status==='Pending'&&r.expiresAtMs&&now>=r.expiresAtMs))return null;
+    return {...dashboardProjection(s),identity:publicIdentity(user)};
+   };
+   let result;
+   if(publicMode){
+    const platform=await platformPromise;
+    result=await platform.readUser(resolveUser,snapshotProject);
+    if(!result)result=await platform.transactUser(resolveUser,project);
+   }else{
+    const checked=(s,fn)=>{const user=resolveUser(s);if(!user)err('Google sign-in required.',401);return fn(s,user);};
+    result=await store.read(s=>checked(s,snapshotProject));
+    if(!result)result=await store.transact(s=>checked(s,project));
+   }
+   response.setHeader('Server-Timing','workspace;dur='+Math.round(performance.now()-start));
+   return json(response,200,result);
+  }
+  // Initial checkout and PNG requests use a single authenticated snapshot, not a scan.
+  if(method==='GET'&&(p==='/api/qr'||p==='/api/checkout/order'&&u.searchParams.get('initial')==='1')){
+   const start=performance.now(),read=s=>getCheckoutOrder(s,u);
+   let o=publicMode?await (await platformPromise).readOrder(u.searchParams.get('order'),u.searchParams.get('token'),read):await store.read(read);
+   if(o.status==='Pending'&&Date.now()>=o.expiresAtMs)o={...o,status:'Expired'};
+   const active=!!o.upiIntentUrl&&o.status==='Pending'&&Date.now()<o.expiresAtMs;
+   response.setHeader('Server-Timing','checkout;dur='+Math.round(performance.now()-start));
+   if(p==='/api/qr'){
+    if(!active)err('UPI QR unavailable.',404);
+    const qrcode=(await import('qrcode')).default,buffer=await qrcode.toBuffer(o.upiIntentUrl,{width:260,margin:2,errorCorrectionLevel:'M'});
+    security(response);response.writeHead(200,{'Content-Type':'image/png'});return response.end(buffer);
+   }
+   let qrDataUrl=null;
+   if(active){try{const qrcode=(await import('qrcode')).default;qrDataUrl=await qrcode.toDataURL(o.upiIntentUrl,{width:260,margin:2,errorCorrectionLevel:'M'});}catch{/* Preserve the existing PNG URL as a fallback. */}}
+   return json(response,200,{...checkoutProjection(o),qrDataUrl});
+  }
+  // Combine tenant lookup and atomic order allocation; do not weaken app keys or checkout capabilities.
+  if(publicMode&&method==='POST'&&['/api/v1/orders','/v1/orders','/api/request/pay','/api/checkout/create'].includes(p)){
+   const d=await body(request),platform=await platformPromise;
+   if(p==='/api/v1/orders'||p==='/v1/orders'){
+    const o=await platform.transactApiKey(apiKeyFrom(request),s=>createOrder(s,d,appAuth(s,request),configFor(s)));
+    return json(response,201,{success:true,order:orderResult(o)});
+   }
+   if(p==='/api/request/pay'){
+    const o=await platform.transactRequest(d.request,d.token,s=>{const r=find(s,'requests',d.request);if(!r.requestToken||!safeEq(d.token,r.requestToken))err('Payment request not found.',404);return requestCheckoutOrder(s,r,configFor(s));});
+    return json(response,200,{checkoutUrl:checkoutUrl(o)});
+   }
+   const o=await platform.transactLink(d.id,s=>createLinkCheckout(s,d));
+   return json(response,200,{checkoutUrl:checkoutUrl(o)});
   }
   if(publicMode){
    const platform=await platformPromise;
@@ -191,7 +251,7 @@ export default async function handler(request,response){
    try{const result=await pollReceipts(store,configFor,{manual:true});await flushQueued(store);return json(response,200,{success:true,...result});}
    catch(e){return json(response,e.gmailCode==='reauthorize'?422:e.http||400,{success:false,error:e.gmailCode?e.message:'Receipt sync could not complete.'});}
   }
-  if(method==='GET'&&['/api/state','/api/dashboard','/dashboard'].includes(p)){
+  if(method==='GET'&&['/api/dashboard','/dashboard'].includes(p)){
    const user=await ensureAdmin(request,store);
    await autoPoll(store,DASHBOARD_POLL_MS);let s=await store.transact(s=>{expire(s);return dashboardProjection(s);});return json(response,200,{...s,identity:publicIdentity(user)});
   }
@@ -235,14 +295,10 @@ export default async function handler(request,response){
   if(method==='GET'&&['/api/orders.csv','/orders.csv'].includes(p)){
    await ensureAdmin(request,store);let orders=await store.transact(s=>{expire(s);return s.orders.map(publicOrder);});let fields=['orderId','appId','appName','appOrderId','customerName','email','customerId','customerPhone','decimalAdjustment','originalAmount','payableAmount','slotIndex','status','utr','createdAt','verifiedAt'];let cell=v=>'"'+String(v??'').replace(/^[=+@-]/,"'$&").replaceAll('"','""')+'"';let csv=[fields.join(','),...orders.map(o=>fields.map(k=>cell(o[k])).join(','))].join('\r\n');security(response);response.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':'attachment; filename="pay_nexera-orders.csv"'});return response.end(csv);
   }
-  if(method==='GET'&&p==='/api/checkout/order'){const read=()=>store.transact(s=>{expire(s);return getCheckoutOrder(s,u);});let o=await read();if(canPollOrder(o)){await autoPoll(store,ORDER_POLL_MS);o=await read();}let r=orderResult(o);return json(response,200,{id:r.id,originalAmount:r.originalAmount,payableAmount:r.payableAmount,decimalAdjustment:r.decimalAdjustment!==false,status:r.status,expiresAt:r.expiresAtMs,payeeName:r.payeeName||null,payeeUpi:r.payeeUpi||null,upiIntentUrl:r.upiIntentUrl,qrImageUrl:r.qrImageUrl,mode});}
-  if(method==='GET'&&p==='/api/qr'){
-   let o=await store.transact(s=>getCheckoutOrder(s,u));if(!o.upiIntentUrl||o.status!=='Pending'||Date.now()>=o.expiresAtMs)err('UPI QR unavailable.',404);
-   const qrcode=(await import('qrcode')).default,buffer=await qrcode.toBuffer(o.upiIntentUrl,{width:260,margin:2,errorCorrectionLevel:'M'});security(response);response.writeHead(200,{'Content-Type':'image/png'});return response.end(buffer);
-  }
+  if(method==='GET'&&p==='/api/checkout/order'){const read=()=>store.transact(s=>{expire(s);return getCheckoutOrder(s,u);});let o=await read();if(canPollOrder(o)){await autoPoll(store,ORDER_POLL_MS);o=await read();}return json(response,200,checkoutProjection(o));}
   if(method==='GET'&&p.startsWith('/api/checkout/')){let id=decodeURIComponent(p.slice('/api/checkout/'.length)),l=await store.transact(s=>find(s,'links',id));return json(response,200,{link:l,mode});}
   if(method==='POST'&&p==='/api/checkout/create'){
-   let d=await body(request),order=await store.transact(s=>{let l=find(s,'links',d.id);if(l.status!=='Active')err('Link unavailable.',409);expire(s);let pending=s.orders.find(x=>x.linkId===l.id&&['Pending','Review'].includes(x.status));if(pending)err('An active checkout already exists for this link. Retry after it expires.',409);return createOrder(s,{customer_name:req(d,'customer'),email:req(d,'email'),amount:money(l.amount),linkId:l.id,description:l.title},null,configFor(s));});return json(response,200,{checkoutUrl:checkoutUrl(order)});
+   let d=await body(request),order=await store.transact(s=>createLinkCheckout(s,d));return json(response,200,{checkoutUrl:checkoutUrl(order)});
   }
   if(method==='POST'&&p==='/api/checkout/simulate'){
    if(mode!=='sandbox')err('Simulation is disabled.',403);let d=await body(request),r=await store.transact(s=>{let o=find(s,'orders',d.order);if(!safeEq(d.token,o.checkoutToken))err('Invalid checkout token.',404);return issueSandboxReceipt(s,o);});await flushQueued(store);return json(response,200,{result:r});
