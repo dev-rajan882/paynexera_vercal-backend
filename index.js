@@ -7,6 +7,7 @@ import {blank,apply,expire,find,publicState,publicOrder,publicApp,createOrder,ha
 import {localStore,firestoreStore} from './store.js';
 import {publicPlatform,merchantConfig,paymentProfile,savePaymentProfile} from './merchants.js';
 import {mailSettings,smtpSender,deliverRequest,requestUrl} from './request-mail.js';
+import {flushReceiptMail} from './receipt-mail.js';
 import {beginGmailConnect,finishGmailConnect,disconnectGmail} from './gmail.js';
 import {pollReceipts,canPollOrder,ORDER_POLL_MS,DASHBOARD_POLL_MS} from './polling.js';
 import {firebaseConfig} from './firebase-login.js';
@@ -18,6 +19,7 @@ const mode=process.env.PAYMENT_MODE||'sandbox',deployed=Boolean(process.env.VERC
 if(!['sandbox','reconciliation'].includes(mode))throw Error('Invalid PAYMENT_MODE.');
 const base=(process.env.PUBLIC_BASE_URL||('http://127.0.0.1:'+port)).replace(/\/$/,'');
 const mail=mailSettings(process.env,base),sendRequest=smtpSender(mail);
+const receiptMailEnabled=process.env.PAYMENT_RECEIPT_EMAIL!=='false'&&mode==='reconciliation'&&mail.ready;
 const accountMode=process.env.ACCOUNT_MODE||'private',publicMode=accountMode==='public';
 const c={mode,base,merchantUpi:publicMode?'':process.env.MERCHANT_UPI_ID||'',merchantName:publicMode?'':process.env.MERCHANT_NAME||'',googleId:process.env.GOOGLE_CLIENT_ID||process.env.GOOGLE_LOGIN_CLIENT_ID||'',googleSecret:process.env.GOOGLE_CLIENT_SECRET||process.env.GOOGLE_LOGIN_CLIENT_SECRET||'',googleRedirect:process.env.GOOGLE_REDIRECT_URI||base+'/oauth2callback',sender:publicMode?'':(process.env.GMAIL_RECEIPT_SENDER||'').trim().toLowerCase(),receiptEmail:publicMode?'':(process.env.GMAIL_RECEIPT_EMAIL||'').trim().toLowerCase(),encryptionKey:process.env.TOKEN_ENCRYPTION_KEY||'',admin:process.env.ADMIN_KEY||'',session:process.env.SESSION_SECRET||'',allowed:(process.env.WEBHOOK_ALLOWED_URLS||'').split(',').map(x=>x.trim()).filter(Boolean)};
 const emailPattern=/^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$/;
@@ -84,7 +86,8 @@ async function dispatchEvent(store,eventId){
  try{validateWebhook(ev.url);const response=await fetch(ev.url,{method:'POST',headers:{'Content-Type':'application/json','X-Pay-Nexera-Event':ev.id,'X-Pay-Nexera-Timestamp':ev.timestamp,'X-Pay-Nexera-Signature':ev.signature,'X-Pay-Nexora-Event':ev.id,'X-Pay-Nexora-Timestamp':ev.timestamp,'X-Pay-Nexora-Signature':ev.signature,...(ev.legacyHeaders?{'X-Vex-Event':ev.id,'X-Vex-Timestamp':ev.timestamp,'X-Vex-Signature':ev.signature}:{})},body:ev.body,redirect:'error',signal:AbortSignal.timeout(8000)});status=response.ok?'Delivered':'Failed HTTP '+response.status;}catch{}
  await store.transact(s=>{let x=s.events.find(e=>e.id===eventId);if(x&&x.status==='Dispatching')x.status=status;});
 }
-async function flushQueued(store){const ids=await store.transact(s=>s.events.filter(e=>e.status==='Queued').slice(0,10).map(e=>e.id));for(let i of ids)await dispatchEvent(store,i);}
+async function flushReceipt(store){if(receiptMailEnabled)try{await flushReceiptMail(store,mail,sendRequest);}catch{console.warn('Payment receipt email could not complete.');}}
+async function flushQueued(store){await Promise.all([flushReceipt(store),(async()=>{const ids=await store.transact(s=>s.events.filter(e=>e.status==='Queued').slice(0,10).map(e=>e.id));for(let i of ids)await dispatchEvent(store,i);})()]);}
 async function autoPoll(store,interval){
  if(mode!=='reconciliation')return;
  try{
@@ -93,7 +96,7 @@ async function autoPoll(store,interval){
   await flushQueued(store);
  }catch{/* Keep the stored payment status during Gmail/provider failures. */}
 }
-function dashboardProjection(s){let p=publicState(s,configFor(s));return {...p,storage:process.env.STORE==='firestore'?'firestore':'local',requestEmail:{configured:mail.ready,publicUrl:mail.reachable,reason:mail.reason},accountMode,merchantProfile:publicMode?paymentProfile(s):null,orders:p.orders,apps:p.apps,events:p.events,logs:p.events,gmail:p.gmail};}
+function dashboardProjection(s){let p=publicState(s,configFor(s));return {...p,storage:process.env.STORE==='firestore'?'firestore':'local',paymentReceiptEmail:{enabled:receiptMailEnabled,configured:mail.ready},requestEmail:{configured:mail.ready,publicUrl:mail.reachable,reason:mail.reason},accountMode,merchantProfile:publicMode?paymentProfile(s):null,orders:p.orders,apps:p.apps,events:p.events,logs:p.events,gmail:p.gmail};}
 let badLogin=0,lastBad=0;
 
 export default async function handler(request,response){
@@ -284,18 +287,18 @@ export default async function handler(request,response){
    if(method==='PUT'&&verb==='status'){let d=await body(request);await store.transact(s=>{find(s,'apps',id).active=d.active===true;});return json(response,200,{success:true});}
    if(method==='DELETE'&&!verb){await store.transact(s=>{find(s,'apps',id).active=false;});return json(response,200,{success:true,disabledId:id});}
   }
-  if(method==='GET'&&p==='/api/v1/application'){let a=await store.transact(s=>publicApp(appAuth(s,request)));return json(response,200,{success:true,application:{id:a.id,name:a.name,decimalAdjustment:a.decimalAdjustment}});}
+  if(method==='GET'&&p==='/api/v1/application'){let a=await store.transact(s=>publicApp(appAuth(s,request),s));return json(response,200,{success:true,application:{id:a.id,name:a.name,decimalAdjustment:a.decimalAdjustment,amountMode:a.amountMode,amountModeForced:a.amountModeForced}});}
   if(method==='POST'&&['/api/v1/orders','/v1/orders'].includes(p)){let d=await body(request);let o=await store.transact(s=>createOrder(s,d,appAuth(s,request),configFor(s)));return json(response,201,{success:true,order:orderResult(o)});}
   if(method==='GET'&&['/api/v1/orders','/v1/orders'].includes(p)){
    let orders=await store.transact(s=>{let a=appAuth(s,request);expire(s);return s.orders.filter(o=>o.appId===a.id).map(orderResult);});return json(response,200,{success:true,orders});
   }
   if(method==='GET'&&['/api/order-status','/order-status'].includes(p)){
-   const statusRead=()=>store.transact(s=>{let a=appAuth(s,request);expire(s);let identifier=u.searchParams.get('orderId'),o=s.orders.find(x=>x.appId===a.id&&(x.id===identifier||x.appOrderId===identifier));if(!o)err('Order not found.',404);let r=orderResult(o);return {pollable:canPollOrder(o),result:{success:true,orderId:r.id,status:r.status,payableAmount:r.payableAmount,originalAmount:r.originalAmount,decimalAdjustment:r.decimalAdjustment!==false,appId:r.appId,appName:r.appName,appOrderId:r.appOrderId,utr:r.status==='SUCCESS'?r.utr:null,providerReceiptId:r.providerReceiptId||null,verificationSource:r.verificationSource||null,settlementVerified:r.settlementVerified??null,expiresAt:r.expiresAtMs}};});let {pollable,result}=await statusRead();if(pollable){await autoPoll(store,ORDER_POLL_MS);({result}=await statusRead());}return json(response,200,result);
+   const statusRead=()=>store.transact(s=>{let a=appAuth(s,request);expire(s);let identifier=u.searchParams.get('orderId'),o=s.orders.find(x=>x.appId===a.id&&(x.id===identifier||x.appOrderId===identifier));if(!o)err('Order not found.',404);let r=orderResult(o);return {pollable:canPollOrder(o),receiptQueued:o.receiptEmailStatus==='Queued',result:{success:true,orderId:r.id,status:r.status,payableAmount:r.payableAmount,originalAmount:r.originalAmount,decimalAdjustment:r.decimalAdjustment!==false,appId:r.appId,appName:r.appName,appOrderId:r.appOrderId,utr:r.status==='SUCCESS'?r.utr:null,providerReceiptId:r.providerReceiptId||null,verificationSource:r.verificationSource||null,settlementVerified:r.settlementVerified??null,expiresAt:r.expiresAtMs}};});let {pollable,result,receiptQueued}=await statusRead();if(pollable){await autoPoll(store,ORDER_POLL_MS);({result}=await statusRead());}else if(receiptQueued)await flushReceipt(store);return json(response,200,result);
   }
   if(method==='GET'&&['/api/orders.csv','/orders.csv'].includes(p)){
    await ensureAdmin(request,store);let orders=await store.transact(s=>{expire(s);return s.orders.map(publicOrder);});let fields=['orderId','appId','appName','appOrderId','customerName','email','customerId','customerPhone','decimalAdjustment','originalAmount','payableAmount','slotIndex','status','utr','createdAt','verifiedAt'];let cell=v=>'"'+String(v??'').replace(/^[=+@-]/,"'$&").replaceAll('"','""')+'"';let csv=[fields.join(','),...orders.map(o=>fields.map(k=>cell(o[k])).join(','))].join('\r\n');security(response);response.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':'attachment; filename="pay_nexera-orders.csv"'});return response.end(csv);
   }
-  if(method==='GET'&&p==='/api/checkout/order'){const read=()=>store.transact(s=>{expire(s);return getCheckoutOrder(s,u);});let o=await read();if(canPollOrder(o)){await autoPoll(store,ORDER_POLL_MS);o=await read();}return json(response,200,checkoutProjection(o));}
+  if(method==='GET'&&p==='/api/checkout/order'){const read=()=>store.transact(s=>{expire(s);return getCheckoutOrder(s,u);});let o=await read();if(canPollOrder(o)){await autoPoll(store,ORDER_POLL_MS);o=await read();}else if(o.receiptEmailStatus==='Queued')await flushReceipt(store);return json(response,200,checkoutProjection(o));}
   if(method==='GET'&&p.startsWith('/api/checkout/')){let id=decodeURIComponent(p.slice('/api/checkout/'.length)),l=await store.transact(s=>find(s,'links',id));return json(response,200,{link:l,mode});}
   if(method==='POST'&&p==='/api/checkout/create'){
    let d=await body(request),order=await store.transact(s=>createLinkCheckout(s,d));return json(response,200,{checkoutUrl:checkoutUrl(order)});
