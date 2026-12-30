@@ -60,7 +60,7 @@ export function smtpSender(config,fetcher=globalThis.fetch){
   const response=await fetcher('https://api.brevo.com/v3/smtp/email',{
    method:'POST',redirect:'error',signal:AbortSignal.timeout(12000),
    headers:{'api-key':config.apiKey,'content-type':'application/json',accept:'application/json'},
-   body:JSON.stringify({sender:{email:config.user,name:config.senderName},to:[{email:message.to}],subject:message.subject,htmlContent:html,tags:['paynexera-payment-request']})
+   body:JSON.stringify({sender:{email:config.user,name:config.senderName},to:[{email:message.to}],subject:message.subject,htmlContent:html,textContent:message.text,tags:[message.receipt===true?'paynexera-payment-receipt':'paynexera-payment-request']})
   });
   if(response.status!==201){console.warn('Brevo email request rejected (HTTP '+Number(response.status)+').');throw Error('Brevo email request rejected.');}
   const result=await response.json();
