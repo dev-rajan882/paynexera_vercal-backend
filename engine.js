@@ -28,12 +28,17 @@ export function allocate(s,base,t=Date.now()){
 export function createApp(s,d,t=Date.now()){
  let name=req(d,'name'),webhookUrl=String(d.webhookUrl??'').trim();
  validateWebhook(webhookUrl);
- let a={id:id('APP'),name,webhookUrl,decimalAdjustment:decimalSetting(d.decimalAdjustment),active:true,date:iso(t),createdAt:iso(t)};
- let secret=rotateApp(a);s.apps.unshift(a);log(s,'application.created',a.id,t);return {app:publicApp(a),...secret};
+ let a={id:id('APP'),name,webhookUrl,active:true,date:iso(t),createdAt:iso(t)};
+ setAppAmount(a,d.decimalAdjustment);let secret=rotateApp(a);s.apps.unshift(a);log(s,'application.created',a.id,t);return {app:publicApp(a,s),...secret};
 }
 export function validateWebhook(v){if(!v)return;let parsed;try{parsed=new URL(v);}catch{throw Error('Enter a valid HTTPS webhook URL.');}if(parsed.protocol!=='https:'||parsed.username||parsed.password||parsed.hash||parsed.port&&parsed.port!=='443')throw Error('Webhook must use HTTPS on port 443 without credentials or fragment.');}
 export function rotateApp(a){let apiKey='pay_nexera_'+crypto.randomBytes(24).toString('hex'),webhookSecret='whsec_'+crypto.randomBytes(24).toString('hex');a.apiKeyHash=hash(apiKey);a.apiKeyHint=apiKey.slice(0,15)+'…'+apiKey.slice(-4);a.webhookSecret=webhookSecret;return {apiKey,webhookSecret};}
-export function publicApp(a){let {apiKeyHash,webhookSecret,...v}=a;return {...v,decimalAdjustment:a.decimalAdjustment!==false};}
+export function appAmountMode(a){return a?.amountMode==='inherit'?'inherit':a?.decimalAdjustment===false?'false':a?.decimalAdjustment===true?'true':'inherit';}
+export function workspaceAmountMode(s){return {decimalAdjustment:s?.settings?.decimalAdjustment!==false,forceAll:s?.settings?.forceAllAmountMode===true};}
+export function effectiveDecimal(s,a){const global=workspaceAmountMode(s),selected=appAmountMode(a);return !a||global.forceAll||selected==='inherit'?global.decimalAdjustment:selected==='true';}
+function setAppAmount(a,value){if(value==='inherit'||value===undefined){a.amountMode='inherit';delete a.decimalAdjustment;}else{a.decimalAdjustment=decimalSetting(value);a.amountMode=a.decimalAdjustment?'true':'false';}}
+export function publicApp(a,s){let {apiKeyHash,webhookSecret,...v}=a;return {...v,amountMode:appAmountMode(a),decimalAdjustment:effectiveDecimal(s,a),amountModeForced:workspaceAmountMode(s).forceAll};}
+export const validReceiptEmail=v=>typeof v==='string'&&v.length<=160&&/^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(v);
 export function publicOrder(o){let {checkoutToken,...v}=o;return v;}
 export function createOrder(s,d,app,config,t=Date.now()){
  let base=paise(d.amount), appOrderId=String(d.app_order_id??'').trim(), requestedId=d.order_id??'';
@@ -58,7 +63,7 @@ export function createOrder(s,d,app,config,t=Date.now()){
  if(s.orders.some(o=>o.appId===appId&&((appOrderId&&o.id===appOrderId)||(customId&&o.appOrderId===customId))))conflict();
  if(!s.integrations.UPI)throw Error('UPI is disabled.');
  if(s.mode==='reconciliation'&&(!config.merchantConfigured||!config.googleConfigured||!config.senderConfigured||!s.auth||!s.gmailMeta?.email||s.gmailMeta.lastError==='reauthorize'||(config.receiptEmail&&config.receiptEmail!==s.gmailMeta.email)))throw Object.assign(Error('Complete merchant UPI and Gmail receipt setup before creating payment orders.'),{http:409});
- const decimalAdjustment=app?.decimalAdjustment!==false;
+ const decimalAdjustment=effectiveDecimal(s,app);
  let {amount,slot}=decimalAdjustment?allocate(s,base,t):{amount:base,slot:0},orderId=customId||id('pay_nexera'),name=String(d.customer_name??d.customer??d.customer_id??'Guest').trim().slice(0,120)||'Guest',customerEmail=String(d.email??d.customer_email??'').trim().slice(0,160),customerPhone=String(d.customer_phone??d.phone??'').trim().slice(0,40),note='Order '+orderId;
  let upiIntentUrl=null;
  if(s.mode==='reconciliation'&&config.merchantUpi&&config.merchantName){
@@ -85,6 +90,8 @@ function verify(s,o,utr,t,source,providerReceiptId=null){
  if(utr&&(s.orders.some(x=>x.id!==o.id&&x.utr===utr)||s.transactions.some(x=>x.utr===utr)))throw Error('UTR already used.');
  // Only after known verifier; never accept amount alone as final confirmation in reconciliation mode.
  o.status='Paid';o.utr=utr;o.verifiedAt=iso(t);o.verifiedAtMs=t;o.releasedAtMs=t;o.verificationSource=source;o.providerReceiptId=providerReceiptId;o.settlementVerified=source==='merchant-confirmed bank/PSP record';
+ // Queue only at the verified payment transition, never on a client-side success screen.
+ if(s.mode==='reconciliation')o.receiptEmailStatus=validReceiptEmail(o.email)?'Queued':'Skipped: no valid email';
  let tx={id:id('TXN'),order:o.id,customer:o.customer,email:o.email,customerId:o.customerId,customerPhone:o.customerPhone,appName:o.appName,amount:o.amount,method:'UPI',status:'Success',date:iso(t),utr,providerReceiptId,appId:o.appId,source};
  s.transactions.unshift(tx);if(o.linkId){let l=s.links.find(x=>x.id===o.linkId);if(l){l.status='Paid';for(let other of s.orders)if(other.id!==o.id&&other.linkId===l.id&&other.status==='Pending'){other.status='Cancelled';other.releasedAtMs=t;}}}
  if(o.requestId){let r=s.requests.find(x=>x.id===o.requestId);if(r){r.status='Paid';r.paidAt=iso(t);r.paidOrderId=o.id;r.paidAmount=o.payableAmount;for(const other of s.orders)if(other.id!==o.id&&other.requestId===r.id&&other.status==='Pending'){other.status='Cancelled';other.releasedAtMs=t;}}}
@@ -192,17 +199,17 @@ export function available(s){return Math.max(0,s.transactions.filter(t=>t.status
 export function publicState(s,config){
  const {auth,authSessions,loginAttempts,gmailAttempts,gmailMeta,gmailPoll,tenants,apps,orders,events,requests,...rest}=s;
  // Admin dashboard can see event metadata, not signatures or signed raw payloads.
- return {...rest,requests:requests.map(({requestToken,emailAttemptId,...r})=>r),apps:apps.map(publicApp),orders:orders.map(publicOrder),keys:apps.map(a=>({id:a.id,name:a.name,prefix:a.apiKeyHint,status:a.active?'Active':'Revoked',date:a.date})),events:events.map(({body,signature,...x})=>x),gmail:{connected:!!auth&&!!gmailMeta?.email,configured:config.googleConfigured??false,needsReconnect:!!auth&&(!gmailMeta?.email||gmailMeta.lastError==='reauthorize'||!!(config.receiptEmail&&config.receiptEmail!==gmailMeta.email)),email:gmailMeta?.email||null,connectedAt:gmailMeta?.connectedAt||null,lastSync:gmailMeta?.lastSync||null,lastError:gmailMeta?.lastError||null,scanned:gmailMeta?.scanned||0,matched:gmailMeta?.matched||0,confirmed:gmailMeta?.confirmed||0,duplicates:gmailMeta?.duplicates||0,unmatched:gmailMeta?.unmatched||0,unparsed:gmailMeta?.unparsed||0,parserVersion:RECEIPT_PARSER_VERSION,rejectionReasons:gmailMeta?.rejectionReasons||{},ambiguous:gmailMeta?.ambiguous||0,truncated:!!gmailMeta?.truncated,sender:config.senderConfigured?config.sender:null,expectedEmail:config.receiptEmail||null,autoSyncSeconds:config.autoSyncSeconds||0,pollingEnabled:config.mode==='reconciliation',orderPollMinimumMs:4000,dashboardPollMinimumMs:8000,autoConfirm:!!config.paytmAutoConfirm},merchantConfigured:!!config.merchantConfigured};
+ return {...rest,requests:requests.map(({requestToken,emailAttemptId,...r})=>r),apps:apps.map(a=>publicApp(a,s)),amountPolicy:workspaceAmountMode(s),orders:orders.map(publicOrder),keys:apps.map(a=>({id:a.id,name:a.name,prefix:a.apiKeyHint,status:a.active?'Active':'Revoked',date:a.date})),events:events.map(({body,signature,...x})=>x),gmail:{connected:!!auth&&!!gmailMeta?.email,configured:config.googleConfigured??false,needsReconnect:!!auth&&(!gmailMeta?.email||gmailMeta.lastError==='reauthorize'||!!(config.receiptEmail&&config.receiptEmail!==gmailMeta.email)),email:gmailMeta?.email||null,connectedAt:gmailMeta?.connectedAt||null,lastSync:gmailMeta?.lastSync||null,lastError:gmailMeta?.lastError||null,scanned:gmailMeta?.scanned||0,matched:gmailMeta?.matched||0,confirmed:gmailMeta?.confirmed||0,duplicates:gmailMeta?.duplicates||0,unmatched:gmailMeta?.unmatched||0,unparsed:gmailMeta?.unparsed||0,parserVersion:RECEIPT_PARSER_VERSION,rejectionReasons:gmailMeta?.rejectionReasons||{},ambiguous:gmailMeta?.ambiguous||0,truncated:!!gmailMeta?.truncated,sender:config.senderConfigured?config.sender:null,expectedEmail:config.receiptEmail||null,autoSyncSeconds:config.autoSyncSeconds||0,pollingEnabled:config.mode==='reconciliation',orderPollMinimumMs:4000,dashboardPollMinimumMs:8000,autoConfirm:!!config.paytmAutoConfirm},merchantConfigured:!!config.merchantConfigured};
 }
 export function apply(s,a,d,c,t=Date.now()){
  expire(s,t);
  switch(a){
  case 'create_app':case 'create_key':return createApp(s,d,t);
- case 'rotate_app':{let app=find(s,'apps',d.id);let secret=rotateApp(app);log(s,'application.rotated',app.id,t);return {app:publicApp(app),...secret};}
- case 'toggle_app':{let app=find(s,'apps',d.id);app.active=!app.active;return publicApp(app);}
- case 'revoke_key':{let app=find(s,'apps',d.id);app.active=false;return publicApp(app);}
- case 'update_app_amount_mode':{let app=find(s,'apps',d.id);app.decimalAdjustment=decimalSetting(d.decimalAdjustment,app.decimalAdjustment!==false);log(s,'application.amount_mode',app.id+' · '+(app.decimalAdjustment?'adjusted':'exact'),t);return publicApp(app);}
- case 'update_app_webhook':{let app=find(s,'apps',d.id),url=String(d.webhookUrl??'').trim();validateWebhook(url);app.webhookUrl=url;return publicApp(app);}
+ case 'rotate_app':{let app=find(s,'apps',d.id);let secret=rotateApp(app);log(s,'application.rotated',app.id,t);return {app:publicApp(app,s),...secret};}
+ case 'toggle_app':{let app=find(s,'apps',d.id);app.active=!app.active;return publicApp(app,s);}
+ case 'revoke_key':{let app=find(s,'apps',d.id);app.active=false;return publicApp(app,s);}
+ case 'update_app_amount_mode':{let app=find(s,'apps',d.id);if(d.decimalAdjustment===undefined)throw Error('Amount mode required.');setAppAmount(app,d.decimalAdjustment);log(s,'application.amount_mode',app.id+' · '+appAmountMode(app),t);return publicApp(app,s);}
+ case 'update_app_webhook':{let app=find(s,'apps',d.id),url=String(d.webhookUrl??'').trim();validateWebhook(url);app.webhookUrl=url;return publicApp(app,s);}
  case 'create_order':return publicOrder(createOrder(s,{...d,requestId:undefined,linkId:undefined},null,c,t));
  case 'simulate_payment':{if(s.mode!=='sandbox')throw Error('Simulation disabled.');let o=createOrder(s,{...d,requestId:undefined,linkId:undefined},null,c,t);return issueSandboxReceipt(s,o,t);}
  case 'pay_order':return issueSandboxReceipt(s,find(s,'orders',d.id),t);
@@ -222,6 +229,7 @@ export function apply(s,a,d,c,t=Date.now()){
  case 'test_webhook':{let x=find(s,'webhooks',d.id);if(x.status!=='Active')throw Error('Webhook disabled.');log(s,'webhook.test',x.url,t,'Simulated');return {status:'Simulated'};}
  case 'confirm_receipt':return confirmReceipt(s,d,t);
  case 'reject_receipt':{let r=find(s,'receipts',d.id);if(r.status!=='Review')throw Error('Already reviewed.');let o=find(s,'orders',r.orderId);o.status='Expired';o.expiredAtMs=t;o.releasedAtMs=t;r.status='Rejected';log(s,'payment.receipt_rejected',r.utr,t);return {status:'Rejected'};}
+ case 'save_amount_policy':{if(d.decimalAdjustment===undefined||d.forceAll===undefined)throw Error('Amount policy required.');const enabled=decimalSetting(d.decimalAdjustment),force=decimalSetting(d.forceAll);s.settings={...s.settings,decimalAdjustment:enabled,forceAllAmountMode:force};log(s,'settings.amount_policy', (enabled?'Adjusted':'Exact')+' · '+(force?'Force all':'Respect app overrides'),t);return workspaceAmountMode(s);}
  case 'save_settings':{if(!['Asia/Kolkata','UTC','America/New_York','Europe/London'].includes(d.timezone))throw Error('Invalid timezone.');s.settings={...s.settings,name:req(d,'name'),business:req(d,'business'),email:email(d),timezone:d.timezone,notifications:d.notifications===true};return s.settings;}
  default:throw Error('Unknown action.');
  }
